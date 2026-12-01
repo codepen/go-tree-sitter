@@ -46,14 +46,12 @@ func ParseCtx(ctx context.Context, content []byte, lang *Language) (*Node, error
 type Parser struct {
 	isClosed bool
 	c        *C.TSParser
-	cancel   *uintptr
+	limit    int // operation limit in microseconds, 0 = none
 }
 
 // NewParser creates new Parser
 func NewParser() *Parser {
-	cancel := uintptr(0)
-	p := &Parser{c: C.ts_parser_new(), cancel: &cancel}
-	C.ts_parser_set_cancellation_flag(p.c, (*C.size_t)(unsafe.Pointer(p.cancel)))
+	p := &Parser{c: C.ts_parser_new()}
 	runtime.SetFinalizer(p, (*Parser).Close)
 	return p
 }
@@ -102,23 +100,10 @@ func (p *Parser) ParseCtx(ctx context.Context, oldTree *Tree, content []byte) (*
 		BaseTree = oldTree.c
 	}
 
-	parseComplete := make(chan struct{})
-
-	// run goroutine only if context is cancelable to avoid performance impact
-	if ctx.Done() != nil {
-		go func() {
-			select {
-			case <-ctx.Done():
-				atomic.StoreUintptr(p.cancel, 1)
-			case <-parseComplete:
-				return
-			}
-		}()
-	}
-
+	cancel, stop := watch(ctx)
 	input := C.CBytes(content)
-	BaseTree = C.ts_parser_parse_string(p.c, BaseTree, (*C.char)(input), C.uint32_t(len(content)))
-	close(parseComplete)
+	BaseTree = C.call_ts_parser_parse_string(p.c, BaseTree, (*C.char)(input), C.uint32_t(len(content)), cancel, p.timeoutMicros())
+	stop()
 	C.free(input)
 
 	return p.convertTSTree(ctx, BaseTree)
@@ -143,11 +128,42 @@ func (p *Parser) ParseInputCtx(ctx context.Context, oldTree *Tree, input Input) 
 		BaseTree = oldTree.c
 	}
 
+	cancel, stop := watch(ctx)
 	funcID := readFuncs.register(input.Read)
-	BaseTree = C.call_ts_parser_parse(p.c, BaseTree, C.int(funcID), C.TSInputEncoding(input.Encoding))
+	BaseTree = C.call_ts_parser_parse(p.c, BaseTree, C.int(funcID), C.TSInputEncoding(input.Encoding), cancel, p.timeoutMicros())
 	readFuncs.unregister(funcID)
+	stop()
 
 	return p.convertTSTree(ctx, BaseTree)
+}
+
+// watch returns a flag that becomes non-zero once ctx is done, and a func that stops watching.
+// The flag is allocated per parse so a late cancellation cannot leak into the next parse.
+func watch(ctx context.Context) (cancel *C.size_t, stop func()) {
+	flag := new(uintptr)
+	cancel = (*C.size_t)(unsafe.Pointer(flag))
+
+	// run goroutine only if context is cancelable to avoid performance impact
+	if ctx.Done() == nil {
+		return cancel, func() {}
+	}
+
+	parseComplete := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			atomic.StoreUintptr(flag, 1)
+		case <-parseComplete:
+		}
+	}()
+	return cancel, func() { close(parseComplete) }
+}
+
+func (p *Parser) timeoutMicros() C.uint64_t {
+	if p.limit < 0 {
+		return 0 // the old runtime read a negative limit as a huge unsigned one, i.e. no limit
+	}
+	return C.uint64_t(p.limit)
 }
 
 // convertTSTree converts the tree-sitter response into a *Tree or an error.
@@ -162,8 +178,8 @@ func (p *Parser) ParseInputCtx(ctx context.Context, oldTree *Tree, input Input) 
 func (p *Parser) convertTSTree(ctx context.Context, tsTree *C.TSTree) (*Tree, error) {
 	if tsTree == nil {
 		if ctx.Err() != nil {
-			// reset cancellation flag so the parse can be re-used
-			atomic.StoreUintptr(p.cancel, 0)
+			// drop the half-finished parse, otherwise the next parse would resume it against new input
+			C.ts_parser_reset(p.c)
 			// context cancellation caused a timeout, return that error
 			return nil, ctx.Err()
 		}
@@ -180,12 +196,12 @@ func (p *Parser) convertTSTree(ctx context.Context, tsTree *C.TSTree) (*Tree, er
 
 // OperationLimit returns the duration in microseconds that parsing is allowed to take
 func (p *Parser) OperationLimit() int {
-	return int(C.ts_parser_timeout_micros(p.c))
+	return p.limit
 }
 
 // SetOperationLimit limits the maximum duration in microseconds that parsing should be allowed to take before halting
 func (p *Parser) SetOperationLimit(limit int) {
-	C.ts_parser_set_timeout_micros(p.c, C.uint64_t(limit))
+	p.limit = limit
 }
 
 // Reset causes the parser to parse from scratch on the next call to parse, instead of resuming
@@ -365,7 +381,15 @@ func (l *Language) SymbolName(s Symbol) string {
 
 // SymbolType returns named, anonymous, or a hidden type for a Symbol.
 func (l *Language) SymbolType(s Symbol) SymbolType {
-	return SymbolType(C.ts_language_symbol_type((*C.TSLanguage)(l.ptr), s))
+	switch C.ts_language_symbol_type((*C.TSLanguage)(l.ptr), s) {
+	case C.TSSymbolTypeRegular:
+		return SymbolTypeRegular
+	case C.TSSymbolTypeAnonymous:
+		return SymbolTypeAnonymous
+	default:
+		// tree-sitter 0.25 added TSSymbolTypeSupertype; it was reported as auxiliary before
+		return SymbolTypeAuxiliary
+	}
 }
 
 // SymbolCount returns the number of distinct field names in the language.
