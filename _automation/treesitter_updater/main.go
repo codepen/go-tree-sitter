@@ -17,7 +17,7 @@ import (
 
 // Constants for the Tree Sitter version and download URL
 const (
-	sitterVersion = "0.24.4"
+	sitterVersion = "0.27.2"
 	sitterURL     = "https://github.com/tree-sitter/tree-sitter/archive/refs/tags/v" + sitterVersion + ".tar.gz"
 )
 
@@ -42,6 +42,7 @@ func main() {
 	copyFiles(filepath.Join(parentPath, "lib", "src"), filepath.Join(currentDir, "tmpts"), "*.c")
 	copyFiles(filepath.Join(parentPath, "lib", "src"), filepath.Join(currentDir, "tmpts"), "*.h")
 	copyFiles(filepath.Join(parentPath, "lib", "src", "unicode"), filepath.Join(currentDir, "tmpts"), "*.h")
+	copyFiles(filepath.Join(parentPath, "lib", "src", "portable"), filepath.Join(currentDir, "tmpts"), "*.h")
 
 	// Remove the original extracted directory
 	err = os.RemoveAll(parentPath)
@@ -156,6 +157,8 @@ func modifyIncludePaths(path string) error {
 		// Modify the content and write back
 		modifiedContent := strings.ReplaceAll(string(content), `"tree_sitter/`, `"`)
 		modifiedContent = strings.ReplaceAll(modifiedContent, `"unicode/`, `"`)
+		modifiedContent = strings.ReplaceAll(modifiedContent, `"./portable/`, `"`)
+		modifiedContent = strings.ReplaceAll(modifiedContent, `"portable/`, `"`)
 		return os.WriteFile(filePath, []byte(modifiedContent), info.Mode())
 	})
 }
