@@ -43,6 +43,10 @@ func main() {
 	copyFiles(filepath.Join(parentPath, "lib", "src"), filepath.Join(currentDir, "tmpts"), "*.h")
 	copyFiles(filepath.Join(parentPath, "lib", "src", "unicode"), filepath.Join(currentDir, "tmpts"), "*.h")
 	copyFiles(filepath.Join(parentPath, "lib", "src", "portable"), filepath.Join(currentDir, "tmpts"), "*.h")
+	// cgo puts the package dir on the include path, so a local endian.h would shadow the system <endian.h> on Linux
+	if err := os.Rename(filepath.Join(currentDir, "tmpts", "endian.h"), filepath.Join(currentDir, "tmpts", "portable_endian.h")); err != nil {
+		log.Fatalf("Error renaming portable/endian.h: %v", err)
+	}
 
 	// Remove the original extracted directory
 	err = os.RemoveAll(parentPath)
@@ -157,8 +161,8 @@ func modifyIncludePaths(path string) error {
 		// Modify the content and write back
 		modifiedContent := strings.ReplaceAll(string(content), `"tree_sitter/`, `"`)
 		modifiedContent = strings.ReplaceAll(modifiedContent, `"unicode/`, `"`)
-		modifiedContent = strings.ReplaceAll(modifiedContent, `"./portable/`, `"`)
-		modifiedContent = strings.ReplaceAll(modifiedContent, `"portable/`, `"`)
+		modifiedContent = strings.ReplaceAll(modifiedContent, `"./portable/`, `"portable_`)
+		modifiedContent = strings.ReplaceAll(modifiedContent, `"portable/`, `"portable_`)
 		return os.WriteFile(filePath, []byte(modifiedContent), info.Mode())
 	})
 }
